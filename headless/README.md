@@ -23,7 +23,7 @@ $room = '測試群名稱'                          # 須與 LINE 完全一致
 
 `config.ini` 沿用 `[Settings]` 區段、HTTPS `SERVICE_URL` 與測試專用 `BOT_TOKEN`；`login` 不需要 INI。
 啟用長駐時將 `once` 改成 `run`；在同目錄建空的 `stop` 檔會在下一輪前結束，恢復前先移除 `stop`。
-原本明確指定私人資料夾和 INI 路徑的指令仍可用，見 `--help`。同一資料夾只供同一個帳號及測試群使用；不要將登入授權或設定放在 Git、共用或同步資料夾。
+原本明確指定私人資料夾和 INI 路徑的指令仍可用，見 `--help`。同一資料夾只供同一個帳號及一個執行程序使用；不要將登入授權或設定放在 Git、共用或同步資料夾。
 
 `login` 會在私人目錄產生或覆蓋暫存 `pic.png`，並印出路徑。保持終端機開著，在圖片檢視器打開後用手機 LINE 掃描；不要分享檔案。登入程序正常結束或逾時會嘗試移除；若強制關閉，請手動刪除殘留圖片。
 
@@ -31,6 +31,24 @@ $room = '測試群名稱'                          # 須與 LINE 完全一致
 
 `CALLBACK_URL` 留空時，`listen` 不轉送收訊，但持續處理 API 工單。`run`（不帶參數）也可長駐發訊，`once`（不帶參數）只處理一輪；都需要 `SERVICE_URL`、`BOT_TOKEN` 與已授權的 session。
 依工單 `room_name` 與已加入的一般群組或聊天室名稱精確比對；未找到或有重名時保留該工單，不廣播、不猜測。此模式不支援以私訊顯示名稱為目的地。
+
+## 部署到另一台 Windows 主機
+
+1. 將新版 `linebot_headless.exe` 放進正式機的私人部署資料夾。首次部署可用 `config.example.ini` 建立同層的 `config.ini`，再填入該機的 `SERVICE_URL` 和 `BOT_TOKEN`。更新時保留正式機既有的 `config.ini`、`session.json` 和 `jobs.jsonl`，不要搬用測試機的授權或工單紀錄。
+2. 正式機尚未授權時，先在互動式 PowerShell 執行 `.\linebot_headless.exe login`。授權完成後，以同一 Windows 帳號執行 `.\linebot_headless.exe listen`。不帶私人資料夾參數時，程式讀取 EXE 同層的設定；指定資料夾時則讀取該資料夾的設定。
+3. 若要處理派工發訊，將 `CALLBACK_URL` 留空或註解。勿讓 GUI 與 headless 同時取同一個佇列。
+
+### 舊群純文字 fallback
+
+程式預設不允許改用非端對端加密。若要保留舊群並允許純文字 fallback，在正式機實際讀取的 `config.ini` 的 `[Settings]` 區段加入：
+
+```ini
+ALLOW_NON_E2EE_TEXT_ROOM = *
+```
+
+`*` 適用所有已加入的一般群組；也可填單一 LINE 群名（精確比對）。留空或不填即關閉。範例設定已有 `*`，但只複製 EXE 不會更新正式機的設定。改完後重啟 `listen`，用一張新的純文字工單驗證。
+
+此設定適用不指定群組的 API 發訊模式（`listen`、`run`、`once`）。一律先嘗試端對端加密；只有本次遇到 `E2eeUnsupported`，且 LINE 客戶端將該群判為一般模式，才再試一次非端對端加密發送。逾時、網路或授權錯誤不會觸發 fallback，舊工單也不會補發。私訊、舊式聊天室、圖片及影片不適用此 fallback；要求端對端加密的通報請保持關閉。
 
 ## 選填：新訊息 callback
 
@@ -48,7 +66,7 @@ POST JSON：`message_id`、`group_id`、`room_name`、`sender_id`（LINE ID，�
 ## 相容範圍
 
 - 上游 `getWork`、`getFile`、`updateWorkStatus` 及資料欄位不變。沿用文字、
-  JPG/PNG/GIF；通用檔案與 OpenChat 暫不支援。圖文同單會發圖片再發文字，LINE 內為兩則訊息，
+  JPG/PNG/GIF；影片、通用檔案與 OpenChat 發訊暫不支援。圖文同單會發圖片再發文字，LINE 內為兩則訊息，
   不是一筆原子交易。附件驗證不通回報 402。
 - 發前記待核對，兩段都確定完成才記成功並回報 200。若送出結果不確定，該工單停止且不重送。
   若已記成功而回報失敗，重啟後遇同 ID 只補回報，不補發。不要刪紀錄重跑不確定的工單。
@@ -56,6 +74,6 @@ POST JSON：`message_id`、`group_id`、`room_name`、`sender_id`（LINE ID，�
   帳號無權或缺少正常授權取得的加密金鑰時，不能讀取該內容。
 - `session.json` 內含可用 session 與加密金鑰，等同憑證。QR、PIN、session
   不要截圖傳出。部署後遇授權失效，於手機 LINE 確認該登入裝置；不可複製 GUI 的 session。
-- 尚未在實際 LINE 或登出 Windows 桌面的情況驗收。建議順序：專用帳號掃碼 →
+- 已在實際 LINE 驗證舊群的一次性純文字測試；正式派工流程、圖片及 Windows 登出後執行需各自驗收。建議順序：專用帳號掃碼 →
   指定測試群驗證文字與圖片 → 由同一 Windows 執行帳號啟動「不論使用者登入與否都執行」
   的測試工作，真正登出 Windows 後用手機驗收一張測試工單，再考慮切正式佇列。
