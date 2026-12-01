@@ -7,26 +7,43 @@ Cargo 從 GitHub 取得固定的 line-rs 版本（`884203cb747193d83b476460a7a3a
 
 ## 本機操作
 
-在 `D:\mytools\linebot_rust` 的 PowerShell：
+先執行 `headless\build.bat`，把 `headless\target\release\linebot_headless.exe` 複製到 Git 和編譯輸出以外的私人資料夾。
+將測試佇列的 `config.ini` 放在 EXE 同層。登入授權與工作紀錄也預設存在同層，不受 PowerShell 當前路徑影響。
+
+在 EXE 所在資料夾開啟 PowerShell：
 
 ```powershell
-cargo build --manifest-path headless/Cargo.toml --locked
-$exe = Join-Path $PWD 'headless\target\debug\linebot_headless.exe'
-$state = Join-Path $env:LOCALAPPDATA '3wa\linebot-headless-test'
-New-Item -ItemType Directory -Path $state -Force | Out-Null
 $group = 'c00000000000000000000000000000000'   # 換成專用測試群的 LINE 群組 ID
 $room = '測試群名稱'                          # 須與 LINE 完全一致
-& $exe login $state                            # 只在自己的終端機用手機掃 QR
-& $exe check $state $group $room                 # 無發送，無訊息讀取
-& $exe read $state $group $room 5                # 無發送，最多 20 筆近況，只回傳文字
-& $exe once $state $group $room 'D:\path\test-queue.ini'
+.\linebot_headless.exe login                  # 只在自己的終端機用手機掃 QR
+.\linebot_headless.exe check $group $room
+.\linebot_headless.exe read $group $room 5     # 無發送，最多 20 筆，只回傳文字
+.\linebot_headless.exe once $group $room        # 只處理一輪；先確認是測試佇列
 ```
 
-試驗設定沿用原 `[Settings]` 格式、HTTPS `SERVICE_URL`、測試專用
-`BOT_TOKEN`，只給指定測試群排單。不要使用正在由 GUI 領取的正式佇列或正式 token。
-`run` 持續輪詢，同目錄建一個空的 `stop` 檔後會在下一輪前正常停止；要再次開始，
-先移除該檔。狀態目錄只給執行帳號存取，不放在 Git、共用磁碟或同步資料夾。
-同一狀態目錄請固定配同一個帳號、群組和派工佇列；測另一個請用獨立目錄。
+`config.ini` 沿用 `[Settings]` 區段、HTTPS `SERVICE_URL` 與測試專用 `BOT_TOKEN`；`login` 不需要 INI。
+啟用長駐時將 `once` 改成 `run`；在同目錄建空的 `stop` 檔會在下一輪前結束，恢復前先移除 `stop`。
+原本明確指定私人資料夾和 INI 路徑的指令仍可用，見 `--help`。同一資料夾只供同一個帳號及測試群使用；不要將登入授權或設定放在 Git、共用或同步資料夾。
+
+`login` 會在私人目錄產生或覆蓋暫存 `pic.png`，並印出路徑。保持終端機開著，在圖片檢視器打開後用手機 LINE 掃描；不要分享檔案。登入程序正常結束或逾時會嘗試移除；若強制關閉，請手動刪除殘留圖片。
+
+## 不指定群組的 API 發訊
+
+`CALLBACK_URL` 留空時，`listen` 不轉送收訊，但持續處理 API 工單。`run`（不帶參數）也可長駐發訊，`once`（不帶參數）只處理一輪；都需要 `SERVICE_URL`、`BOT_TOKEN` 與已授權的 session。
+依工單 `room_name` 與已加入的一般群組或聊天室名稱精確比對；未找到或有重名時保留該工單，不廣播、不猜測。此模式不支援以私訊顯示名稱為目的地。
+
+## 選填：新訊息 callback
+
+填了 `CALLBACK_URL` 後，執行 `.\linebot_headless.exe listen`，不用群組參數或佇列 token。此模式監聽此專用帳號收到的新私訊、一般群組及聊天室事件，不含 OpenChat；留空時改處理 API 發訊工單，不轉送收訊。只用在已告知參與者且允許轉送的專用帳號。不補舊訊息；同層 `stop` 可停止。不要用個人 LINE 帳號。
+全帳號模式的 JSON 新增 `chat_id` 與 `chat_type`（`direct`／`group`／`room`）；非群組時 `group_id` 是空字串，查不到名稱時 `room_name` 使用 `chat_id`。此模式不取發送工單。callback 未收到 2xx 時會印出錯誤，不保證補送；接收端自行用 `chat_id` 和 `message_id` 去重。
+
+以下是舊的指定群組模式，仍相容：
+
+在 `[Settings]` 加 `CALLBACK_URL = https://你的主機/接收路徑`。留空或不填就停用；只有 `run` 會推送，`once` 不推送。只設定你管理且群組成員允許接收訊息的 HTTPS 端點。
+
+每次輪詢最多檢查近期 20 筆、僅推指定群及啟動後的新訊息，排除機器人自己的訊息。繁忙群組超過視窗上限可能漏訊；不補送停機期間或舊訊息。
+POST JSON：`message_id`、`group_id`、`room_name`、`sender_id`（LINE ID，不是暱稱）、`created_ms`（Unix 毫秒）、`kind`（`text`／`image`／`audio`／`video`／`file`）、`text`（附件為 `null`）。不下載附件、不送原始 LINE 資料或 `BOT_TOKEN`。
+接收端回 2xx 表示收妥；若未確認會在同一次執行的後續輪詢嘗試一樣的近期訊息。請以 `message_id` 或 `Idempotency-Key` 做冪等處理。`CALLBACK_URL` 不跟隨重新導向。
 
 ## 相容範圍
 
