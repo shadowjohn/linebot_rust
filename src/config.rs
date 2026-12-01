@@ -12,33 +12,13 @@ pub struct Settings {
     pub bot_token: String,
     pub user_agent: String,
     pub poll_seconds: u64,
+    pub callback_url: Option<String>,
     pub close_chat_after_send: bool,
 }
 
 impl Settings {
     pub fn parse_ini(text: &str) -> Result<Self> {
-        let mut section = String::new();
-        let mut values = HashMap::<String, String>::new();
-
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-                continue;
-            }
-
-            if section != "settings" {
-                continue;
-            }
-
-            if let Some((key, value)) = line.split_once('=') {
-                values.insert(key.trim().to_ascii_uppercase(), value.trim().to_string());
-            }
-        }
+        let mut values = settings_values(text);
 
         let service_url = take_required(&values, "SERVICE_URL")?;
         let bot_token = take_required(&values, "BOT_TOKEN")?;
@@ -52,6 +32,7 @@ impl Settings {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(5);
+        let callback_url = values.remove("CALLBACK_URL").filter(|v| !v.is_empty());
         let close_chat_after_send = values
             .get("CLOSE_CHAT_AFTER_SEND")
             .map(|v| parse_bool(v))
@@ -62,8 +43,21 @@ impl Settings {
             bot_token,
             user_agent,
             poll_seconds,
+            callback_url,
             close_chat_after_send,
         })
+    }
+
+    pub fn callback_url_from_ini(text: &str) -> Option<String> {
+        settings_values(text)
+            .remove("CALLBACK_URL")
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn text_fallback_room_from_ini(text: &str) -> Option<String> {
+        settings_values(text)
+            .remove("ALLOW_NON_E2EE_TEXT_ROOM")
+            .filter(|value| !value.is_empty())
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self> {
@@ -95,6 +89,32 @@ CLOSE_CHAT_AFTER_SEND = true
 "#,
         default_user_agent()
     )
+}
+
+fn settings_values(text: &str) -> HashMap<String, String> {
+    let mut section = String::new();
+    let mut values = HashMap::<String, String>::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+
+        if section != "settings" {
+            continue;
+        }
+
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim().to_ascii_uppercase(), value.trim().to_string());
+        }
+    }
+    values
 }
 
 fn take_required(values: &HashMap<String, String>, key: &str) -> Result<String> {
