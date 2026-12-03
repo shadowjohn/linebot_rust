@@ -77,3 +77,10 @@ POST JSON：`message_id`、`group_id`、`room_name`、`sender_id`（LINE ID，�
 - 已在實際 LINE 驗證舊群的一次性純文字測試；正式派工流程、圖片及 Windows 登出後執行需各自驗收。建議順序：專用帳號掃碼 →
   指定測試群驗證文字與圖片 → 由同一 Windows 執行帳號啟動「不論使用者登入與否都執行」
   的測試工作，真正登出 Windows 後用手機驗收一張測試工單，再考慮切正式佇列。
+
+
+## 正式機排程與發送紀錄
+
+以工作排程器執行 `linebot_headless.exe listen` 時可使用 LocalSystem（SYSTEM）。程式依 EXE 同層（或指定的私人目錄）取得設定與已授權 session，須確保執行帳號能讀取設定、讀寫狀態，且不開第二個 listener。初次 QR 授權仍在可見的本機工作階段完成。Rust listener 不處理 `restart.txt`；若編排外部重啟監控，先驗證有程序接手再更新。
+
+派工模式把工單編號、UTC Unix 秒、少量階段碼寫到 `listen.log`，不記錄訊息、房名、網址、金鑰、token 或回報內容。每次寫完立即關檔，1 MiB 輪替，只保留一份 `listen.log.1`。例如 `stage=attachment result=download_failed` 是附件下載失敗，`stage=image result=timeout` 是 LINE 圖片發送逾時，`stage=report result=not_confirmed` 是 SystemReport 未確認回報。診斷不改變佇列的防重送機制。

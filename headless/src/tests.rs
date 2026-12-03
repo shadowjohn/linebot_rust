@@ -84,7 +84,7 @@ fn legacy_dispatcher_contract_with_local_http_and_no_line() {
                 },
                 2 | 4 => {
                     assert!(first.contains("id=42") && first.contains("is_ok=1") && first.contains("error_code=200"));
-                    (if i == 2 { "503 Service Unavailable" } else { "200 OK" }, b"{}")
+                    ("200 OK", if i == 2 { br#"{"status":"NO"}"# } else { br#"{"status":"OK"}"# })
                 },
                 _ => unreachable!(),
             };
@@ -109,16 +109,32 @@ fn legacy_dispatcher_contract_with_local_http_and_no_line() {
     let p = root.join("jobs.jsonl");
     let mut journal = super::Journal::open(&p).unwrap();
     let mut sent = Vec::new();
-    let result = super::poll(
+    let diagnostic = super::diagnostics::Diagnostics::at(&root);
+    let result = super::poll_to(
         &api,
-        |part| {
+        |room| {
+            assert_eq!(room, "test");
+            Ok(Some(()))
+        },
+        |_, part| {
             sent.push(part);
             Ok(())
         },
-        "test",
         &mut journal,
         false,
+        Some(&diagnostic),
     );
+    let diagnostics = std::fs::read_to_string(root.join("listen.log")).unwrap();
+    for marker in [
+        "job=42 stage=attachment result=downloaded",
+        "job=42 stage=image result=accepted",
+        "job=42 stage=text result=accepted",
+        "job=42 stage=report result=not_confirmed",
+    ] {
+        assert!(diagnostics.contains(marker));
+    }
+    assert!(!diagnostics.contains("Hello") && !diagnostics.contains("synthetic-only"));
+    std::fs::remove_file(root.join("listen.log")).unwrap();
     assert!(result.is_err());
     assert_eq!(sent.len(), 2);
     assert_eq!(journal.status("42"), Some(super::Outcome::Sent));
@@ -165,7 +181,7 @@ fn long_running_queue_skips_uncertain_delivery_and_sends_following_item() {
                 r#"{"status":"OK","data":[{"id":"first","room_name":"test","message":"ambiguous"},{"id":"next","room_name":"test","message":"normal"}]}"#
             } else {
                 assert!(request.contains("id=next") && request.contains("is_ok=1"));
-                "{}"
+                r#"{"status":"OK"}"#
             };
             write!(
                 conn,

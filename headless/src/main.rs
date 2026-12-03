@@ -1,5 +1,6 @@
 mod callback;
 mod delivery;
+mod diagnostics;
 mod line;
 mod qr;
 #[cfg(test)]
@@ -7,6 +8,7 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use delivery::{Journal, Outcome, Part, plan};
+use diagnostics::Diagnostics;
 use line::Session;
 use linebot_rust::{config::Settings, work_api::WorkApi};
 use std::{env, fs, path::PathBuf, thread, time::Duration};
@@ -163,7 +165,12 @@ fn dispatch_all(dir: &std::path::Path, config: &str, once: bool) -> Result<()> {
     }
     let api = WorkApi::new(&settings).map_err(|_| anyhow::anyhow!("無法建立派工連線"))?;
     let mut journal = Journal::open(&dir.join("jobs.jsonl"))?;
-    let sender = line::Dispatcher::open(&dir.join("session.json"))?;
+    let diagnostic = Diagnostics::at(dir);
+    diagnostic.mark(None, "startup", "journal_ready");
+    let sender = line::Dispatcher::open(&dir.join("session.json")).inspect_err(|_| {
+        diagnostic.mark(None, "startup", "line_session_failed");
+    })?;
+    diagnostic.mark(None, "startup", "line_ready");
     let fallback_room = Settings::text_fallback_room_from_ini(config);
     println!("開始處理 API 發訊工單；依聊天室名稱精確比對，不廣播。");
     loop {
@@ -188,6 +195,7 @@ fn dispatch_all(dir: &std::path::Path, config: &str, once: bool) -> Result<()> {
             |chat, part| sender.send(chat, part, fallback_room.as_deref()),
             &mut journal,
             !once,
+            Some(&diagnostic),
         );
         round_result(result, !once)?;
         if once {
@@ -251,6 +259,7 @@ fn poll(
         |_, part| send(part),
         journal,
         keep_running,
+        None,
     )
 }
 
@@ -260,10 +269,19 @@ fn poll_to<T>(
     mut send: impl FnMut(&T, Part) -> Result<()>,
     journal: &mut Journal,
     keep_running: bool,
+    diagnostic: Option<&Diagnostics>,
 ) -> Result<()> {
-    let work = api
-        .get_work()
-        .map_err(|_| anyhow::anyhow!("取派工失敗（詳細回應未記錄）"))?;
+    let work = api.get_work().map_err(|_| {
+        if let Some(d) = diagnostic {
+            d.mark(None, "queue", "request_failed");
+        }
+        anyhow::anyhow!("取派工失敗（詳細回應未記錄）")
+    })?;
+    if work.status != "OK" {
+        if let Some(d) = diagnostic {
+            d.mark(None, "queue", "not_ok");
+        }
+    }
     ensure!(work.status == "OK", "派工未回傳 OK");
     for job in work.data {
         let result = (|| -> Result<()> {
@@ -276,21 +294,35 @@ fn poll_to<T>(
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
                 "派工 ID 格式不符；未發送"
             );
-            let Some(target) = resolve(&job.room_name)? else {
+            let mark = |stage, detail| {
+                if let Some(d) = diagnostic {
+                    d.mark(Some(&job.id), stage, detail);
+                }
+            };
+            mark("queue", "claimed");
+            let Some(target) =
+                resolve(&job.room_name).inspect_err(|_| mark("room", "lookup_failed"))?
+            else {
+                mark("room", "not_unique");
                 return Ok(());
             };
             if journal.status(&job.id) == Some(Outcome::Pending) {
+                mark("journal", "pending_skip");
                 bail!("工單 {} 發送結果不明；未重送，請先在群內核對", job.id);
             }
             if journal.status(&job.id) == Some(Outcome::Sent) {
-                ack(api, &job.id, true, "200")?;
+                ack(api, &job.id, true, "200", diagnostic)?;
                 return Ok(());
             }
             let data = if job.has_file() {
                 match api.download_file(&job.file_uuid) {
-                    Ok(bytes) => Some(bytes),
+                    Ok(bytes) => {
+                        mark("attachment", "downloaded");
+                        Some(bytes)
+                    }
                     Err(_) => {
-                        ack(api, &job.id, false, "402")?;
+                        mark("attachment", "download_failed");
+                        ack(api, &job.id, false, "402", diagnostic)?;
                         return Ok(());
                     }
                 }
@@ -300,27 +332,40 @@ fn poll_to<T>(
             let parts = match plan(&job, data) {
                 Ok(parts) => parts,
                 Err(code) => {
-                    ack(api, &job.id, false, code)?;
+                    mark("attachment", "validation_failed");
+                    ack(api, &job.id, false, code, diagnostic)?;
                     return Ok(());
                 }
             };
-            journal.record(&job.id, Outcome::Pending)?;
+            journal
+                .record(&job.id, Outcome::Pending)
+                .inspect_err(|_| mark("journal", "pending_write_failed"))?;
             let total = parts.len();
             for (index, part) in parts.into_iter().enumerate() {
                 let kind = match &part {
                     Part::Text(_) => "文字",
                     Part::Image(..) => "圖片",
                 };
+                let stage = if matches!(&part, Part::Image(..)) {
+                    "image"
+                } else {
+                    "text"
+                };
+                mark(stage, "started");
                 if let Err(cause) = send(&target, part) {
+                    mark(stage, diagnostics::classify_send(&cause));
                     bail!(
                         "工單 {} 第 {}/{total} 段（{kind}）：{cause}；結果待核對，未回報成功、未重送",
                         job.id,
                         index + 1
                     );
                 }
+                mark(stage, "accepted");
             }
-            journal.record(&job.id, Outcome::Sent)?;
-            ack(api, &job.id, true, "200")?;
+            journal
+                .record(&job.id, Outcome::Sent)
+                .inspect_err(|_| mark("journal", "sent_write_failed"))?;
+            ack(api, &job.id, true, "200", diagnostic)?;
             Ok(())
         })();
         if let Err(err) = result {
@@ -333,7 +378,21 @@ fn poll_to<T>(
     Ok(())
 }
 
-fn ack(api: &WorkApi, id: &str, ok: bool, code: &str) -> Result<()> {
-    api.update_work_status(id, ok, code)
-        .map_err(|_| anyhow::anyhow!("工單 {id} 回報失敗；未自行重送訊息"))
+fn ack(
+    api: &WorkApi,
+    id: &str,
+    ok: bool,
+    code: &str,
+    diagnostic: Option<&Diagnostics>,
+) -> Result<()> {
+    let result = api.update_work_status_checked(id, ok, code);
+    if let Some(d) = diagnostic {
+        let state = match &result {
+            Ok(()) if ok => "accepted_success",
+            Ok(()) => "accepted_failure",
+            Err(_) => "not_confirmed",
+        };
+        d.mark(Some(id), "report", state);
+    }
+    result.map_err(|_| anyhow::anyhow!("工單 {id} 回報失敗；未自行重送訊息"))
 }
